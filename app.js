@@ -39,10 +39,12 @@ async function loadAirports() {
   const r = await fetch('airports.json');
   const rows = await r.json();
   airports = rows.map(a => ({ icao: a[0], iata: a[1], name: a[2], city: a[3], country: a[4], lat: a[5], lon: a[6], elev: a[7], tz: a[8],
-    _s: norm(a[0] + ' ' + a[1] + ' ' + a[2] + ' ' + a[3]) }));
+    _s: norm(a[0] + ' ' + a[1] + ' ' + a[2] + ' ' + a[3] + ' ' + (a[4] === 'VN' ? (VN_NAMES[a[0]] || '') + ' ' + (VN_ALIAS[a[0]] || '') : '')) }));
   aptMap = Object.fromEntries(airports.map(a => [a.icao, a]));
   return airports;
 }
+// Tên gọi thường dùng (gõ không dấu, viết tắt) cho sân bay Việt Nam
+const VN_ALIAS = { VVTS: 'sai gon saigon tp hcm tphcm hcm ho chi minh hochiminh', VVNB: 'ha noi hanoi hn soc son', VVDN: 'da nang danang dn', VVCR: 'nha trang khanh hoa', VVPQ: 'phu quoc kien giang', VVCI: 'hai phong haiphong', VVCT: 'can tho cantho', VVDL: 'da lat dalat lam dong', VVPB: 'hue thua thien', VVVH: 'vinh nghe an', VVTH: 'tuy hoa phu yen', VVPC: 'quy nhon binh dinh', VVCS: 'con dao con son', VVDH: 'dong hoi quang binh', VVPK: 'pleiku gia lai', VVBM: 'buon ma thuot buon me thuot dak lak', VVCA: 'chu lai quang nam', VVTX: 'tho xuan thanh hoa', VVVD: 'van don quang ninh', VVDB: 'dien bien', VVCM: 'ca mau', VVRG: 'rach gia kien giang', VVVT: 'vung tau', VVLT: 'long thanh dong nai' };
 function norm(s) { return String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase(); }
 const VN_NAMES = Object.fromEntries(Object.entries(NAMES_VI).map(([k, v]) => [k, v[0]]));
 function tzFor(lat, lon) { try { return lat != null && window.tzlookup ? tzlookup(lat, lon) : null; } catch { return null; } }
@@ -582,6 +584,14 @@ function closeSearch() { $('#sheet-search').hidden = true; }
 $('#btn-add').onclick = openSearch; $('#btn-empty-add').onclick = openSearch; $('#btn-search-close').onclick = closeSearch;
 $('#sheet-search').addEventListener('click', e => { if (e.target.id === 'sheet-search') closeSearch(); });
 $('#search-input').addEventListener('input', e => renderSearch(e.target.value));
+$('#search-input').setAttribute('enterkeyhint', 'go');
+$('#search-input').addEventListener('keydown', e => {
+  if (e.key === 'Escape') { closeSearch(); return; }
+  if (e.key !== 'Enter') return;
+  e.preventDefault(); renderSearch(e.target.value);
+  const li = $('#search-results li'); if (!li || !e.target.value.trim()) return;
+  e.target.blur(); closeSearch(); openDetail(li.dataset.id);
+});
 function renderSearch(q) {
   q = q.trim(); const nq = norm(q);
   let res;
@@ -591,8 +601,14 @@ function renderSearch(q) {
     const up = q.toUpperCase();
     const exact = all.filter(a => a.icao === up || a.iata === up);
     const pre = all.filter(a => !exact.includes(a) && (a.icao.startsWith(up) || a.iata.startsWith(up)));
-    const word = nq.length >= 2 ? all.filter(a => !exact.includes(a) && !pre.includes(a) && a._s.includes(nq)) : [];
-    res = [...exact, ...pre, ...word].slice(0, 40);
+    const words = nq.split(/\s+/).filter(Boolean);
+    const word = nq.length >= 2 ? all.filter(a => !exact.includes(a) && !pre.includes(a) && words.every(w => a._s.includes(w))) : [];
+    // Ưu tiên sân bay Việt Nam, rồi sân bay có mã IATA (sân bay lớn)
+    const rank = a => (a.country === 'VN' ? 0 : 2) + (a.iata ? 0 : 1);
+    const byRank = l => l.map((a, i) => [a, i]).sort((x, y) => rank(x[0]) - rank(y[0]) || x[1] - y[1]).map(x => x[0]);
+    // Tên gọi tắt/không dấu của sân bay VN (hn, hcm, sai gon…) đứng ngay sau mã khớp đúng
+    const alias = nq.length >= 2 ? all.filter(a => a.country === 'VN' && !exact.includes(a) && (' ' + norm(VN_ALIAS[a.icao] || '') + ' ').includes(' ' + nq + ' ')) : [];
+    res = [...exact.filter(a => a.country === 'VN'), ...alias, ...exact.filter(a => a.country !== 'VN'), ...byRank(pre.filter(a => !alias.includes(a))), ...byRank(word.filter(a => !alias.includes(a)))].slice(0, 40);
     if (/^[A-Z0-9]{4}$/.test(up) && !res.some(a => a.icao === up)) res.unshift({ icao: up, iata: '', name: 'Mã ICAO ' + up + ' (ngoài danh bạ – thử tải)', city: '', country: '' });
     $('#search-hint').textContent = res.length ? res.length + ' kết quả' : 'Không tìm thấy';
   }
@@ -643,7 +659,8 @@ function legendHtml() {
 window.legendHtml = legendHtml;
 /* ---------- Tiện ích ---------- */
 let toastT;
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 2200); }
+function toast(msg, ms) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, ms || Math.min(6000, 1800 + msg.length * 40)); }
+$('#toast').addEventListener('click', () => { $('#toast').hidden = true; });
 
 /* ---------- Khởi động ---------- */
 (async function init() {
@@ -658,6 +675,20 @@ function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = fal
   if (!cache.ts || !Object.keys(cache.metar).length) $('#apt-list').innerHTML = favs.map(() => '<li class="skeleton"></li>').join('');
   await refreshAll(true);
   schedule();
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    // Có bản mới: SW mới tự kích hoạt (skipWaiting) rồi trang tải lại 1 lần — không cần anh tải lại 2 lần.
+    const hadCtl = !!navigator.serviceWorker.controller; let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadCtl || reloaded) return; reloaded = true;
+      const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+      if (typing) { toast('Đã có bản mới – sẽ cập nhật khi mở lại app'); return; }
+      location.reload();
+    });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+      const check = () => reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+      setInterval(check, 30 * 60e3);
+    }).catch(() => {});
+  }
   window.afterInit?.();
 })();

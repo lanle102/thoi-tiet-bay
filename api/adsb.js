@@ -1,5 +1,5 @@
 // Proxy ADS-B (Node sin1; đã thử Edge/hkg1/hnd1/bom1 + UA trình duyệt + HTTP/1.1 + IPv4 — Vercel vẫn không tới được adsb.lol).
-// Proxy ADS-B (chạy tại sin1): adsb.lol, adsb.fi, adsb.one, airplanes.live, OpenSky.
+// Proxy ADS-B (chạy tại sin1): adsb.lol, adsb.fi, adsb.one, airplanes.live (OpenSky bỏ 07/12/2026: luôn hết thời gian từ máy chủ đám mây, làm chậm 10 giây).
 // Gọi song song, retry 1 lần, trả khi đã có dữ liệu (không chờ nguồn chậm hết timeout).
 // Cache ~8s theo toạ độ làm tròn / theo mã tìm.
 const UA = { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', Accept: 'application/json,text/plain,*/*', 'Accept-Language': 'en-US,en;q=0.9' };
@@ -134,8 +134,7 @@ module.exports = async function handler(req, res) {
     ['adsb.lol', () => getJSON(readsb('https://api.adsb.lol', by, q, lat, lon, rad))],
     ['adsb.fi', () => getJSON(fiUrl(by, q, lat, lon, rad))],
     ['adsb.one', () => getJSON(readsb('https://api.adsb.one', by, q, lat, lon, rad))],
-    ['airplanes.live', () => getJSON(readsb('https://api.airplanes.live', by, q, lat, lon, rad))],
-    ['OpenSky Network', () => opensky(by, q, lat, lon, rad)]
+    ['airplanes.live', () => getJSON(readsb('https://api.airplanes.live', by, q, lat, lon, rad))]
   ];
   const timed = srcs.map(([name, fn]) => [name, async () => {
     const t0 = Date.now();

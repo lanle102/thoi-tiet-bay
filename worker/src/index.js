@@ -125,8 +125,7 @@ async function handleAdsb(req, url, ctx) {
     ['adsb.lol', () => getJSON(readsb('https://api.adsb.lol', by, q, la, lo, rad))],
     ['adsb.fi', () => getJSON(fiUrl(by, q, la, lo, rad))],
     ['adsb.one', () => getJSON(readsb('https://api.adsb.one', by, q, la, lo, rad))],
-    ['airplanes.live', () => getJSON(readsb('https://api.airplanes.live', by, q, la, lo, rad))],
-    ['OpenSky Network', () => opensky(by, q, la, lo, rad)]
+    ['airplanes.live', () => getJSON(readsb('https://api.airplanes.live', by, q, la, lo, rad))]
   ];
   const timed = srcs.map(([name, fn]) => [name, async () => {
     const t0 = Date.now();

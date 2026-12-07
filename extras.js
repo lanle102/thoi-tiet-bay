@@ -19,6 +19,8 @@ document.getElementById('tabbar').addEventListener('click', e => {
 });
 
 document.body.dataset.tab = 'list';
+// Chạm dòng ghi công bản đồ để mở rộng / thu gọn (mặc định 1 dòng cho đỡ che bản đồ)
+document.addEventListener('click', e => { const a = e.target.closest('.leaflet-control-attribution'); if (a && !e.target.closest('a')) a.classList.toggle('open'); });
 document.getElementById('banner').addEventListener('click', e => { e.currentTarget.hidden = true; });
 /* ---------- Dữ liệu sân bay: đường băng + tần số ---------- */
 const shardCache = {}, apData = {};

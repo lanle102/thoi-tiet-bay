@@ -1,21 +1,28 @@
 'use strict';
-/* Theo dõi máy bay – ADS-B: Cloudflare Worker (chính) hoặc Vercel /api/adsb (dự phòng) gộp adsb.lol + adsb.fi + airplanes.live + OpenSky; trình duyệt gọi thẳng nguồn còn CORS (hiện thử airplanes.live). Thông tin chặng từ adsbdb.com. */
-const TR = { map: null, layer: null, trailLayer: null, sel: null, timer: null, mode: null, list: [], trails: LS.get('trails', {}), src: '', now: 0, err: '', parts: [] };
-const HCMC = [10.823, 106.630];
+/* Theo dõi máy bay (tối ưu điện thoại) – bản đồ toàn màn hình, ô tìm có gợi ý, bảng trượt dưới.
+   ADS-B: Cloudflare Worker (adsb.lol) + Vercel /api/adsb (adsb.lol + adsb.fi) gọi song song, gộp theo hex.
+   Lấy theo ô lưới 5° bán kính 250 NM (không phụ thuộc mức zoom) → nhiều máy bay hơn, cache dùng chung. Thông tin chặng từ adsbdb.com. */
+const TR = { map: null, layer: null, trailLayer: null, sel: null, timer: null, mode: null, list: [], trails: LS.get('trails', {}), src: '', now: 0, err: '', parts: [], ghost: new Map(), sheet: 'peek', busy: false };
+const HCMC = [10.823, 106.630], TR_ZOOM = 7, GRID = 5, TILE_R = 250, MAX_TILES = 4, GHOST_MS = 45000;
 const PLANE = '<svg viewBox="0 0 24 24"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>';
 function trInit() {
   if (TR.map) return;
-  TR.map = L.map('tr-map', { zoomControl: false, worldCopyJump: true });
+  TR.map = L.map('tr-map', { zoomControl: false, worldCopyJump: true, attributionControl: false });
   L.control.zoom({ position: 'bottomright' }).addTo(TR.map);
-  attachBasemap(TR.map, 'ADS-B: adsb.lol / adsb.fi / airplanes.live / OpenSky (ODbL/CC)');
+  L.control.attribution({ position: 'bottomleft', prefix: false }).addTo(TR.map);
+  attachBasemap(TR.map, 'ADS-B: adsb.lol / adsb.fi (ODbL)');
   TR.trailLayer = L.layerGroup().addTo(TR.map); TR.layer = L.layerGroup().addTo(TR.map);
   TR.skipMove = true;
-  TR.map.setView(HCMC, 9);
-  TR.map.on('click', () => { if (TR.sel) { TR.sel = null; trPanel(); trDraw(); } });
+  TR.map.setView(HCMC, TR_ZOOM);
+  TR.map.on('click', () => { trSug(false); if (TR.sel) { TR.sel = null; trSheet('peek'); trPanel(); trDraw(); } else if (TR.sheet === 'half') trSheet('peek'); });
+  TR.map.on('zoomend', () => { const on = TR.map.getZoom() >= 9; if (on !== TR.lblOn) { TR.lblOn = on; trDraw(); } });
+  TR.map.on('movestart', () => { trSug(false); document.getElementById('tr-q').blur(); });
   TR.map.on('moveend', () => {
     if (TR.skipMove || TR.mode?.by !== 'view') return;
+    const k = viewTiles().map(t => t.k).join('|');
+    if (k === TR.tileKey) { trPanel(); return; } // vẫn trong cùng ô lưới: dữ liệu đã có, khỏi tải lại
     clearTimeout(TR.moveTimer);
-    TR.moveTimer = setTimeout(() => { if (tab === 'track') trTick(); }, 800);
+    TR.moveTimer = setTimeout(() => { if (tab === 'track') trTick(); }, 500);
   });
 }
 window.showTrack = () => {
@@ -28,34 +35,45 @@ window.showTrack = () => {
     trStart();
   });
 };
-function viewQuery() {
-  if (!TR.map) return { lat: HCMC[0].toFixed(4), lon: HCMC[1].toFixed(4), r: 50 };
-  const b = TR.map.getBounds(), c = b.getCenter();
-  const rNm = Math.min(250, Math.max(5, Math.ceil(c.distanceTo(b.getNorthEast()) / 1852)));
-  return { lat: c.lat.toFixed(4), lon: c.lng.toFixed(4), r: rNm };
+/* Ô lưới 5°×5°, mỗi ô hỏi 1 điểm tâm bán kính 250 NM (phủ trọn ô). Tối đa 4 ô gần tâm màn hình nhất. */
+function viewTiles() {
+  const c = TR.map ? TR.map.getCenter() : { lat: HCMC[0], lng: HCMC[1] };
+  const b = TR.map ? TR.map.getBounds() : null;
+  const s = b ? b.getSouth() : c.lat - 1, n = b ? b.getNorth() : c.lat + 1, w = b ? b.getWest() : c.lng - 1, e = b ? b.getEast() : c.lng + 1;
+  const cells = [];
+  for (let la = Math.floor(Math.max(-85, s) / GRID); la <= Math.floor(Math.min(85, n) / GRID); la++)
+    for (let lo = Math.floor(w / GRID); lo <= Math.floor(e / GRID); lo++) {
+      const lat = (la + .5) * GRID; let lon = (lo + .5) * GRID; lon = ((lon + 540) % 360) - 180;
+      cells.push({ lat, lon, k: lat + ',' + lon, d: (lat - c.lat) ** 2 + ((lon - c.lng) * Math.cos(c.lat * Math.PI / 180)) ** 2 });
+    }
+  const seen = new Set();
+  return cells.filter(x => !seen.has(x.k) && seen.add(x.k)).sort((a, b) => a.d - b.d).slice(0, MAX_TILES);
 }
+function viewQuery() { const t = viewTiles()[0]; return { lat: t.lat, lon: t.lon, r: TILE_R }; }
 function trGoHcmc() {
   if (!TR.map) return;
-  TR.skipMove = true;
-  TR.mode = { by: 'view' };
-  TR.sel = null;
-  TR.map.setView(HCMC, 9, { animate: false });
+  TR.skipMove = true; TR.mode = { by: 'view' }; TR.sel = null;
+  TR.map.setView(HCMC, TR_ZOOM, { animate: false });
   requestAnimationFrame(() => { TR.skipMove = false; trTick(); trStart(); });
 }
 function trLocate() {
   if (!navigator.geolocation) { toast('Không lấy được vị trí — về TP.HCM'); trGoHcmc(); return; }
+  toast('Đang lấy vị trí…');
   navigator.geolocation.getCurrentPosition(
     pos => {
-      TR.skipMove = true;
-      TR.mode = { by: 'view' };
-      TR.sel = null;
-      TR.map.setView([pos.coords.latitude, pos.coords.longitude], 11, { animate: false });
+      TR.skipMove = true; TR.mode = { by: 'view' }; TR.sel = null;
+      TR.map.setView([pos.coords.latitude, pos.coords.longitude], 8, { animate: false });
+      if (TR.me) TR.me.remove();
+      TR.me = L.circleMarker([pos.coords.latitude, pos.coords.longitude], { radius: 7, color: '#fff', weight: 2, fillColor: '#0a84ff', fillOpacity: 1 }).addTo(TR.map);
       requestAnimationFrame(() => { TR.skipMove = false; trTick(); trStart(); });
     },
     () => { toast('Không lấy được vị trí — về TP.HCM'); trGoHcmc(); },
     { enableHighAccuracy: false, timeout: 8000, maximumAge: 60 * 1000 }
   );
 }
+/* Mã hãng IATA → ICAO cho số hiệu chuyến (VJ123 → VJC123) khi adsbdb chưa có lịch. */
+const AIRLINE_ICAO = { VN: 'HVN', VJ: 'VJC', QH: 'BAV', BL: 'PIC', VU: 'VAG', '0V': 'VFC', SQ: 'SIA', TR: 'TGW', MI: 'SLK', CX: 'CPA', UO: 'HKE', KE: 'KAL', OZ: 'AAR', LJ: 'JNA', '7C': 'JJA', TW: 'TWB', JL: 'JAL', NH: 'ANA', CI: 'CAL', BR: 'EVA', JX: 'SJX', IT: 'TTW', TG: 'THA', FD: 'AIQ', WE: 'THD', VZ: 'TVJ', PG: 'BKP', SL: 'TLM', DD: 'NOK', AK: 'AXM', D7: 'XAX', MH: 'MAS', OD: 'MXD', CZ: 'CSN', MU: 'CES', CA: 'CCA', HU: 'CHH', '3U': 'CSC', ZH: 'CSZ', MF: 'CXA', QR: 'QTR', EK: 'UAE', EY: 'ETD', TK: 'THY', AF: 'AFR', LH: 'DLH', BA: 'BAW', QF: 'QFA', JQ: 'JST', PR: 'PAL', '5J': 'CEB', Z2: 'APG', GA: 'GIA', QZ: 'AWQ', '8M': 'MMA', K6: 'KHV', QV: 'LAO', AI: 'AIC', '6E': 'IGO', UL: 'ALK', BG: 'BBC', KC: 'KZR', SU: 'AFL', '3K': 'JSA', GK: 'JJP', MM: 'APJ' };
+function iataToIcao(q) { const m = /^([A-Z0-9]{2})(\d{1,4}[A-Z]?)$/.exec(q); if (!m) return null; const p = AIRLINE_ICAO[m[1]]; return p ? p + m[2].replace(/^0+(?=\d)/, '') : null; }
 async function flightToCallsign(q) { // số hiệu IATA (VN220) → callsign ICAO (HVN220) qua adsbdb
   try { const r = await fetchT('https://api.adsbdb.com/v0/callsign/' + q, 8000); const j = await r.json(); return j.response?.flightroute?.callsign_icao || null; } catch { return null; }
 }
@@ -63,7 +81,8 @@ async function flightToCallsign(q) { // số hiệu IATA (VN220) → callsign IC
    adsb.lol và adsb.fi không gửi Access-Control-Allow-Origin; OpenSky chỉ cho https://opensky-network.org.
    airplanes.live bị Cloudflare 403 từ máy chủ đám mây nên chưa xem được header CORS – thử từ điện thoại/trình duyệt. */
 const ADSB_CF = 'https://thoi-tiet-bay-adsb.lehonglan102.workers.dev';
-const DIRECT = ['airplanes.live'];
+// airplanes.live/adsb.lol/adsb.fi không gửi CORS (kiểm tra lại 07/12/2026) → không gọi thẳng từ trình duyệt nữa.
+const DIRECT = [];
 const directState = {};
 function canDirect(name) {
   const s = directState[name];
@@ -223,65 +242,121 @@ function addTrail(a) {
   while (t.length && now - t[0][3] > 3 * 3600e3) t.shift(); if (t.length > 1500) t.splice(0, t.length - 1500);
 }
 function saveTrails() { const keep = {}; const now = Date.now(); for (const [k, v] of Object.entries(TR.trails)) if (v.length && now - v[v.length - 1][3] < 3 * 3600e3) keep[k] = v; TR.trails = keep; LS.set('trails', keep); }
-async function trSearch() {
-  let q = normalizeReg(document.getElementById('tr-q').value); if (q.length < 2) { toast('Nhập callsign, số hiệu, số đăng ký hoặc hex'); return; }
-  let by = document.getElementById('tr-by').value; if (by === 'auto') by = guessBy(q);
-  let note = '';
+
+function trDescribe(qRaw) {
+  const q = normalizeReg(qRaw); if (q.length < 2) return null;
+  const by = guessBy(q), reg = expandReg(q);
+  if (by === 'reg' && reg) return { q, by, label: 'số đăng ký ' + reg };
+  if (by === 'hex') return { q, by, label: 'mã hex ' + q };
+  if (by === 'flight') { const cs = iataToIcao(q); return { q, by, label: 'số hiệu ' + q + (cs ? ' (callsign ' + cs + ')' : '') }; }
+  return { q, by, label: 'callsign ' + q };
+}
+async function trSearch(arg) {
+  const input = document.getElementById('tr-q');
+  let q = normalizeReg(typeof arg === 'string' ? arg : input.value);
+  if (q.length < 2) { toast('Gõ ít nhất 2 ký tự: số hiệu (VN220), callsign (HVN220), số đăng ký (VN-A339)'); input.focus(); return; }
+  trSug(false); input.blur();
+  // Máy bay đang có trên bản đồ thì chọn luôn, khỏi gọi mạng.
+  const local = trLocalMatch(q);
+  if (local.length === 1 || (local[0] && trKey(local[0]).includes('|' + q + '|'))) { trPick(local[0].hex); return; }
+  let by = guessBy(q), note = '';
   const raw = q, reg = expandReg(q);
   let list = [];
+  TR.busy = true; trSummary('Đang tìm «' + raw + '»…');
   try {
     if (by === 'reg' && reg) {
       note = raw !== reg ? `Số đăng ký ${raw} → ${reg}` : `Số đăng ký ${reg}`;
       list = await adsbPair(reg, raw.replace(/-/g, ''));
-    } else {
-      if (by === 'reg' && !reg) note = 'Thử số đăng ký «' + q + '» (không nhận được dạng chuẩn)';
-      if (by === 'flight') { const cs = await flightToCallsign(q); if (cs) { note = `Số hiệu ${q} → callsign ${cs} (adsbdb.com)`; q = cs; } else note = `Không đổi được số hiệu ${q} sang callsign ICAO – thử tìm thẳng`; by = 'callsign'; }
-      list = await adsb({ by, q });
-    }
-  } catch (e) { toast((e && e.message) || 'Không tìm được máy bay'); return; }
-  if (!list.length) { toast('Không thấy máy bay «' + raw + '»' + (note ? ' — ' + note : '')); return; }
-  if (list.length === 1) TR.sel = list[0].hex;
-  else TR.sel = TR.sel && list.some(a => a.hex === TR.sel) ? TR.sel : list[0].hex;
-  const a = list.find(x => x.hex === TR.sel) || list[0];
+    } else if (by === 'flight') {
+      // Đổi số hiệu → callsign: bảng mã hãng (tức thì) và adsbdb (song song), tìm cả hai.
+      const guess = iataToIcao(q) || q;
+      const pGuess = adsb({ by: 'callsign', q: guess }, { silent: true });
+      const cs = await flightToCallsign(q);
+      const rs = [await pGuess];
+      if (cs && cs !== guess) rs.push(await adsb({ by: 'callsign', q: cs }, { silent: true }));
+      note = `Số hiệu ${q} → callsign ${[...new Set([guess, cs].filter(Boolean))].join(' / ')}`;
+      list = mergeAc(rs.map(x => x.ac));
+      by = 'callsign';
+    } else list = await adsb({ by, q });
+  } catch (e) { TR.busy = false; trSummary(); toast((e && e.message) || 'Không tìm được máy bay'); return; }
+  TR.busy = false;
+  if (!list.length) {
+    trSummary();
+    toast(`Không thấy «${raw}» đang bay${note ? ' (' + note + ')' : ''}. Có thể máy bay đang đỗ, tắt ADS-B hoặc ngoài vùng phủ sóng miễn phí.`, 5000);
+    return;
+  }
+  TR.sel = list[0].hex;
+  const a = list[0];
   TR.keep = list.slice();
-  TR.list = list;
+  TR.list = mergeAc([TR.list, list]);
   TR.mode = { by: 'view', note };
   TR.skipMove = true;
-  TR.map.setView([a.lat, a.lon], Math.max(TR.map.getZoom(), 9), { animate: false });
-  trDraw(); trPanel(); renderSrc();
+  TR.map.setView([a.lat, a.lon], Math.max(TR.map.getZoom(), 8), { animate: false });
+  trSheet('half'); trDraw(); trPanel();
+  setTimeout(() => trShowAbove(a, true), 300);
   requestAnimationFrame(() => { TR.skipMove = false; trTick(); });
   trStart();
 }
 function trStart() { clearInterval(TR.timer); TR.timer = setInterval(() => { if (tab === 'track' && !document.hidden) trTick(); }, 12000); }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && tab === 'track' && TR.mode) trTick(); });
 async function trTick() {
   const m = TR.mode; if (!m) return;
   TR.gen = (TR.gen || 0) + 1;
   const gen = TR.gen;
+  if (!TR.list.length) trSummary('Đang tải máy bay…');
   try {
     let list;
     if (m.by === 'view') {
-      const q = viewQuery();
-      TR.viewR = q.r;
-      list = await adsb({ by: 'point', lat: q.lat, lon: q.lon, r: q.r });
-      if (TR.sel && !list.some(a => a.hex === TR.sel)) { const s = await adsb({ by: 'hex', q: TR.sel }).catch(() => []); list = list.concat(s); }
+      const tiles = viewTiles();
+      TR.tileKey = tiles.map(t => t.k).join('|');
+      const rs = await Promise.all(tiles.map(t => adsb({ by: 'point', lat: t.lat, lon: t.lon, r: TILE_R }, { silent: true })));
+      if (TR.sel && !rs.some(x => x.ac.some(a => a.hex === TR.sel))) rs.push(await adsb({ by: 'hex', q: TR.sel }, { silent: true }).catch(() => ({ ac: [], parts: [] })));
+      list = mergeAc(rs.map(x => x.ac));
       if (TR.keep) { list = mergeAc([list, TR.keep]); TR.keep = null; }
+      // Gộp trạng thái nguồn qua các ô
+      const by = new Map();
+      for (const x of rs) for (const p of x.parts || []) { const c = by.get(p.name); if (!c) by.set(p.name, { ...p }); else if (!p.err) { c.n = (c.err ? 0 : c.n) + p.n; c.err = ''; c.via = p.via; } }
+      TR.parts = [...by.values()]; TR.now = Math.max(0, ...rs.map(x => x.now || 0)) || Date.now();
+      TR.err = list.length || TR.parts.some(p => !p.err) ? '' : (rs.map(x => x.err).find(Boolean) || 'Không nguồn ADS-B nào trả dữ liệu');
+      TR.nTiles = tiles.length;
     } else if (m.by === 'regcs') list = await adsbPair(m.qReg, m.qCs);
     else list = await adsb({ by: m.by, q: m.q });
     if (gen !== TR.gen) return;
-    const seen = new Set(); TR.list = list.filter(a => a.lat != null && a.lon != null && !seen.has(a.hex) && seen.add(a.hex)); TR.list.forEach(addTrail); saveTrails();
+    // Giữ máy bay vừa mất tín hiệu thêm 45 giây (mờ đi) cho đỡ nhấp nháy khi 1 nguồn lỗi.
+    const now = Date.now(), fresh = new Set();
+    for (const a of list) { if (a.lat == null || a.lon == null) continue; fresh.add(a.hex); TR.ghost.set(a.hex, { a: { ...a, _stale: false }, t: now }); }
+    for (const [h, g] of TR.ghost) if (now - g.t > GHOST_MS) TR.ghost.delete(h);
+    TR.list = [...TR.ghost.values()].map(g => fresh.has(g.a.hex) ? g.a : { ...g.a, _stale: true });
+    TR.list.filter(a => !a._stale).forEach(addTrail); saveTrails();
   } catch (e) { if (gen !== TR.gen) return; TR.err = e.name === 'AbortError' ? 'hết thời gian chờ' : e.message; }
-  trDraw(); trPanel(); renderSrc();
+  trDraw(); trPanel();
 }
 const altTxt = a => a.alt_baro === 'ground' ? 'trên mặt đất' : a.alt_baro != null ? Math.round(a.alt_baro).toLocaleString('vi-VN') + ' ft' : '—';
+const csOf = a => (a.flight || '').trim();
+// Cập nhật marker tại chỗ (không xoá-vẽ lại) để chạm vào máy bay không bị mất khi dữ liệu vừa làm mới.
+const TR_MK = new Map();
 function trDraw() {
-  if (!TR.map) return; TR.layer.clearLayers(); TR.trailLayer.clearLayers();
+  if (!TR.map) return; TR.trailLayer.clearLayers();
+  const showLbl = TR.map.getZoom() >= 9, keep = new Set();
   for (const a of TR.list) {
-    const sel = a.hex === TR.sel, gnd = a.alt_baro === 'ground' || a.ground, rot = a.track ?? a.true_heading ?? 0;
-    const ic = L.divIcon({ className: 'ac-ic' + (sel ? ' sel' : '') + (gnd ? ' gnd' : ''), html: `<div style="transform:rotate(${rot}deg)">${PLANE}</div>`, iconSize: [28, 28], iconAnchor: [14, 14] });
-    const mk = L.marker([a.lat, a.lon], { icon: ic, zIndexOffset: sel ? 1000 : 0 }).addTo(TR.layer);
-    mk.bindTooltip(`${esc((a.flight || '').trim() || a.r || a.hex)}<br><small>${altTxt(a)}</small>`, { direction: 'top', offset: [0, -10], className: 'stn-label' });
-    mk.on('click', e => { L.DomEvent.stopPropagation(e); TR.sel = a.hex; trPanel(); trDraw(); });
+    const sel = a.hex === TR.sel, gnd = a.alt_baro === 'ground' || a.ground, rot = Math.round(a.track ?? a.true_heading ?? 0);
+    const lbl = showLbl || sel ? esc(csOf(a) || a.r || a.hex) : '';
+    const sig = [sel, gnd, a._stale, rot, lbl].join('|');
+    keep.add(a.hex);
+    let e = TR_MK.get(a.hex);
+    if (!e) {
+      const mk = L.marker([a.lat, a.lon], { keyboard: false }).addTo(TR.layer);
+      mk.on('click', ev => { L.DomEvent.stopPropagation(ev); trPick(mk._hex, false); });
+      e = { mk, sig: '' }; TR_MK.set(a.hex, e);
+    } else e.mk.setLatLng([a.lat, a.lon]);
+    e.mk._hex = a.hex;
+    if (e.sig !== sig) {
+      e.sig = sig;
+      e.mk.setIcon(L.divIcon({ className: 'ac-ic' + (sel ? ' sel' : '') + (gnd ? ' gnd' : '') + (a._stale ? ' stale' : ''), html: `<div style="transform:rotate(${rot}deg)">${PLANE}</div>${lbl ? `<span class="ac-lbl">${lbl}</span>` : ''}`, iconSize: [40, 40], iconAnchor: [20, 20] }));
+      e.mk.setZIndexOffset(sel ? 1000 : 0);
+    }
   }
+  for (const [h, e] of TR_MK) if (!keep.has(h)) { e.mk.remove(); TR_MK.delete(h); }
   const showTrail = TR.sel ? [TR.sel] : TR.mode?.by !== 'view' ? TR.list.map(a => a.hex) : [];
   for (const h of showTrail) { const t = TR.trails[h]; if (t?.length > 1) L.polyline(t.map(p => [p[0], p[1]]), { color: '#ff9f0a', weight: 3, opacity: .9 }).addTo(TR.trailLayer); }
 }
@@ -290,15 +365,45 @@ async function routeInfo(cs) { cs = (cs || '').trim(); if (!cs) return null; if 
   try { const j = await (await fetchT('https://api.adsbdb.com/v0/callsign/' + cs, 8000)).json(); routeCache[cs] = j.response?.flightroute || null; } catch { routeCache[cs] = null; } return routeCache[cs]; }
 async function acInfo(hex) { if (hex in acCache) return acCache[hex];
   try { const j = await (await fetchT('https://api.adsbdb.com/v0/aircraft/' + hex, 8000)).json(); acCache[hex] = j.response?.aircraft || null; } catch { acCache[hex] = null; } return acCache[hex]; }
+
+/* ---------- Bảng trượt dưới + tóm tắt ---------- */
+function trSheet(state) {
+  TR.sheet = state;
+  const el = document.getElementById('tr-sheet'); if (!el) return;
+  el.dataset.state = state;
+  document.getElementById('tr-handle').setAttribute('aria-expanded', state !== 'peek');
+}
+function trInView() { if (!TR.map) return TR.list; const b = TR.map.getBounds(); return TR.list.filter(a => b.contains([a.lat, a.lon])); }
+function srcShort() {
+  const ok = (TR.parts || []).filter(p => !p.err && p.n).map(p => p.name);
+  return ok.length ? [...new Set(ok)].join(' + ') : '';
+}
+function trSummary(msg) {
+  const el = document.getElementById('tr-sum'); if (!el) return;
+  if (msg) { el.innerHTML = `<span class="spin"></span>${esc(msg)}`; return; }
+  const n = TR.list.length, sel = TR.list.find(x => x.hex === TR.sel), nv = trInView().length;
+  const t = TR.now ? fmtLocalNow(TR.now) : '';
+  if (TR.err && !n) { el.innerHTML = `<b class="errtxt">Chưa tải được máy bay</b> · thử lại sau ít giây`; return; }
+  el.innerHTML = sel ? `<b>${esc(csOf(sel) || sel.r || sel.hex)}</b> · ${altTxt(sel)}${sel.gs != null ? ' · ' + Math.round(sel.gs) + ' kt' : ''}`
+    : `<b>${nv} máy bay</b> trong khung nhìn${n > nv ? ` <span class="muted">(${n} quanh vùng)</span>` : ''}${t ? ' · ' + t : ''}`;
+}
 function trPanel() {
+  trSummary();
   const el = document.getElementById('tr-panel'), m = TR.mode;
-  const head = `<div class="tr-meta">${m ? (m.by === 'view' ? `Vùng bản đồ · ${TR.viewR || viewQuery().r} NM` : `Tìm ${({ callsign: 'callsign', reg: 'số đăng ký', regcs: 'số đăng ký', hex: 'hex' })[m.by] || m.by} «${esc(m.q)}»`) : ''} · ${TR.list.length} máy bay${TR.now ? ' · lúc ' + fmtUTC(new Date(TR.now), false) + ' (' + fmtLocalNow(TR.now) + ' giờ máy)' : ''}${m?.note ? '<br>' + esc(m.note) : ''}${TR.err ? `<br><span class="errtxt">Không có dữ liệu: ${esc(TR.err)}</span>` : ''}</div>`;
   const a = TR.list.find(x => x.hex === TR.sel);
   if (!a) {
-    const rows = TR.list.slice().sort((x, y) => (y.alt_baro === 'ground' ? -1 : y.alt_baro || 0) - (x.alt_baro === 'ground' ? -1 : x.alt_baro || 0)).slice(0, 60).map(a => `<div class="tr-item" data-hex="${a.hex}"><b>${esc((a.flight || '').trim() || '—')}</b><span>${esc(a.r || '')}</span><span>${esc(a.t || '')}</span><span>${altTxt(a)}</span><span>${a.gs != null ? Math.round(a.gs) + ' kt' : ''}</span></div>`).join('');
-    el.innerHTML = head + (rows || (m ? '<div class="muted" style="padding:8px">Không thấy máy bay nào' + (m.by !== 'view' ? ' (có thể máy bay đang không phát ADS-B hoặc ngoài vùng phủ)' : '') + '.</div>' : '')) + '<div class="note">ADS-B từ mạng tình nguyện; không phủ toàn cầu, có thể trễ vài giây. Vết bay vẽ từ các lần cập nhật kể từ khi mở (nguồn trace đầy đủ của adsb.lol chặn truy cập tự động).</div>';
+    const inV = new Set(trInView().map(a => a.hex));
+    const byAlt = (x, y) => (y.alt_baro === 'ground' ? -1 : y.alt_baro || 0) - (x.alt_baro === 'ground' ? -1 : x.alt_baro || 0);
+    const item = a => `<button class="tr-item${a._stale ? ' stale' : ''}" data-hex="${a.hex}"><b>${esc(csOf(a) || '—')}</b><span>${esc(a.r || '')}</span><span>${esc(a.t || '')}</span><span>${altTxt(a)}</span><span>${a.gs != null ? Math.round(a.gs) + ' kt' : ''}</span></button>`;
+    const inList = TR.list.filter(a => inV.has(a.hex)).sort(byAlt), outList = TR.list.filter(a => !inV.has(a.hex)).sort(byAlt);
+    const rows = inList.slice(0, 80).map(item).join('') + (outList.length ? `<div class="tr-sep">Ngoài khung nhìn (${outList.length})</div>` + outList.slice(0, 60).map(item).join('') : '');
+    const errs = (TR.parts || []).filter(p => p.err).map(p => `${esc(p.name)} (${esc(p.via || '')}): ${esc(p.err)}`);
+    el.innerHTML = (rows || (m ? '<div class="muted" style="padding:10px 4px">Không thấy máy bay nào trong vùng này. Kéo bản đồ sang chỗ khác hoặc thu nhỏ.</div>' : ''))
+      + `<p class="note">Dữ liệu ADS-B miễn phí từ mạng tình nguyện (adsb.lol, adsb.fi): ở Việt Nam ít trạm thu hơn Flightradar24 nên thấy ít máy bay hơn. Máy bay mờ = vừa mất tín hiệu (giữ 45 giây).${m?.note ? '<br>' + esc(m.note) : ''}</p>`
+      + `<details class="tr-srcd"><summary>Chi tiết nguồn</summary><div>Mỗi lần lấy ${TR.nTiles || 1} vùng bán kính ${TILE_R} NM quanh bản đồ.<br>${(TR.parts || []).filter(p => !p.err).map(p => `${esc(p.name)}: ${p.n} (${esc(p.via || '')})`).join('<br>')}${errs.length ? '<br><span class="muted">Không dùng được: ' + errs.join('; ') + '</span>' : ''}</div></details>`;
     return;
   }
+  const head = '';
   const kmh = a.gs != null ? Math.round(a.gs * 1.852) : null, alt = a.alt_baro === 'ground' ? null : a.alt_baro;
   const vr = a.baro_rate ?? a.geom_rate;
   const rows = [['Callsign', esc((a.flight || '').trim() || '—')], ['Số đăng ký', esc(a.r || '—')], ['Loại máy bay', esc(a.t || '—') + (a.desc ? ` <small>${esc(a.desc)}</small>` : '')], ['Hex ICAO', esc(a.hex)],
@@ -307,11 +412,11 @@ function trPanel() {
     ['Hướng bay', a.track != null ? `${Math.round(a.track)}° (${compass(a.track)})` : '—'], ['Tốc độ lên/xuống', vr != null ? `${vr > 0 ? '+' : ''}${vr} ft/phút` : '—'],
     ['Squawk', esc(a.squawk || '—') + (/^(7500|7600|7700)$/.test(a.squawk || '') ? ' <b class="errtxt">KHẨN CẤP</b>' : '')], ['Vị trí', `${a.lat.toFixed(4)}, ${a.lon.toFixed(4)}${a.seen_pos != null ? ` <small>(${Math.round(a.seen_pos)} giây trước)</small>` : ''}`]];
   if (a.wd != null) rows.push(['Gió tại độ cao (máy bay tính)', `${pad3(a.wd)}° ${a.ws} kt${a.oat != null ? ` · OAT ${a.oat}°C` : ''}`]);
-  el.innerHTML = head + `<div class="card"><div class="card-head"><h3>${esc((a.flight || '').trim() || a.r || a.hex)}</h3><span class="sub">nguồn gộp</span><button class="linkbtn" id="tr-close" style="margin-left:auto">Đóng</button></div>
+  el.innerHTML = head + `<div class="card"><div class="card-head"><h3>${esc((a.flight || '').trim() || a.r || a.hex)}</h3><span class="sub">${esc(a.t || '')}${a._stale ? ' · mất tín hiệu' : ''}</span><button class="linkbtn tr-x" id="tr-close" aria-label="Đóng">Đóng</button></div>
     <div id="tr-route" class="note" style="padding:8px 12px"></div><div class="drows">${rows.map(r => `<div class="drow"><div class="k">${r[0]}</div><div class="v">${r[1]}</div></div>`).join('')}</div>
     <div class="note" style="padding:0 12px 10px">Vết bay: ${(TR.trails[a.hex] || []).length} điểm từ các lần cập nhật. <a href="https://globe.adsb.lol/?icao=${a.hex}" target="_blank" rel="noopener">Xem trace đầy đủ trên adsb.lol ↗</a></div>
     <div style="padding:0 12px 12px"><a class="fr24btn" href="https://www.flightradar24.com/${encodeURIComponent((a.flight || '').trim() || a.r || '')}" target="_blank" rel="noopener">Mở trên Flightradar24 ↗</a></div></div>`;
-  document.getElementById('tr-close').onclick = () => { TR.sel = null; trPanel(); trDraw(); };
+  document.getElementById('tr-close').onclick = () => { TR.sel = null; trSheet('peek'); trPanel(); trDraw(); };
   Promise.all([routeInfo(a.flight), acInfo(a.hex)]).then(([rt, ac]) => {
     const box = document.getElementById('tr-route'); if (!box || TR.sel !== a.hex) return;
     const b = [];
@@ -320,7 +425,66 @@ function trPanel() {
     box.innerHTML = b.join('<br>') || 'Không có thông tin chặng/máy bay từ adsbdb.com.';
   });
 }
-document.getElementById('tr-panel').addEventListener('click', e => { const it = e.target.closest('.tr-item'); if (!it) return; TR.sel = it.dataset.hex; const a = TR.list.find(x => x.hex === TR.sel); if (a) TR.map.panTo([a.lat, a.lon]); trPanel(); trDraw(); });
-document.getElementById('tr-go').onclick = trSearch;
-document.getElementById('tr-q').addEventListener('keydown', e => { if (e.key === 'Enter') trSearch(); });
-document.getElementById('tr-locate').onclick = trLocate;
+
+function trPick(hex, pan = true) {
+  TR.sel = hex; const a = TR.list.find(x => x.hex === hex);
+  trSug(false); trSheet('half'); trPanel(); trDraw();
+  if (a) setTimeout(() => trShowAbove(a, pan), 300); // chờ bảng trượt mở xong rồi mới đo
+  document.getElementById('tr-panel').scrollTop = 0;
+}
+// Đưa máy bay đang chọn vào phần bản đồ còn thấy (phía trên bảng trượt), không để bị bảng che.
+function trShowAbove(a, force) {
+  const map = TR.map, mapEl = map.getContainer(), sh = document.getElementById('tr-sheet');
+  const H = mapEl.clientHeight, top = 70, sheetTop = Math.min(H, sh.getBoundingClientRect().top - mapEl.getBoundingClientRect().top);
+  const want = L.point(mapEl.clientWidth / 2, (top + Math.max(top + 60, sheetTop - 40)) / 2 + 20);
+  const cur = map.latLngToContainerPoint([a.lat, a.lon]);
+  const visible = cur.x > 30 && cur.x < mapEl.clientWidth - 30 && cur.y > top && cur.y < sheetTop - 30;
+  if (visible && !force) return;
+  TR.skipMove = true;
+  map.panBy(cur.subtract(want), { animate: false });
+  requestAnimationFrame(() => { TR.skipMove = false; });
+}
+/* ---------- Gợi ý khi gõ ---------- */
+const trKey = a => '|' + [csOf(a), (a.r || '').replace(/-/g, ''), a.r || '', a.hex.toUpperCase()].join('|').toUpperCase() + '|';
+function trLocalMatch(q) {
+  q = normalizeReg(q).replace(/-/g, ''); if (!q) return [];
+  const alt = iataToIcao(q);
+  return TR.list.map(a => { const k = trKey(a).replace(/-/g, ''); const i = Math.min(...[q, alt].filter(Boolean).map(x => { const j = k.indexOf(x); return j < 0 ? 99 : (k[j - 1] === '|' ? 0 : 1); })); return { a, i }; })
+    .filter(x => x.i < 99).sort((x, y) => x.i - y.i).map(x => x.a);
+}
+function trSug(show) {
+  const ul = document.getElementById('tr-sug'), input = document.getElementById('tr-q');
+  document.getElementById('tr-clear').hidden = !input.value;
+  if (!show) { ul.hidden = true; return; }
+  const v = input.value.trim();
+  const d = trDescribe(v);
+  if (!d) {
+    ul.innerHTML = `<li class="tr-hint">Gõ số hiệu <b>VN220</b>, <b>VJ123</b> · callsign <b>HVN1180</b> · số đăng ký <b>VNA339</b> hoặc <b>VN-A339</b> · hex <b>888123</b></li>`;
+    ul.hidden = false; return;
+  }
+  const loc = trLocalMatch(v).slice(0, 6);
+  ul.innerHTML = loc.map(a => `<li><button data-hex="${a.hex}"><span class="ac-mini">${PLANE}</span><b>${esc(csOf(a) || a.r || a.hex)}</b><span>${esc([a.r, a.t, altTxt(a)].filter(Boolean).join(' · '))}</span><em>trên bản đồ</em></button></li>`).join('')
+    + `<li><button data-go="1"><span class="ac-mini">🔍</span><b>Tìm «${esc(d.q)}»</b><span>theo ${esc(d.label)}</span></button></li>`;
+  ul.hidden = false;
+}
+(function trBindUi() {
+  const input = document.getElementById('tr-q');
+  input.addEventListener('input', () => trSug(true));
+  input.addEventListener('focus', () => { trSug(true); });
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); trSearch(); } if (e.key === 'Escape') { trSug(false); input.blur(); } });
+  document.getElementById('tr-form').addEventListener('submit', e => { e.preventDefault(); trSearch(); });
+  document.getElementById('tr-clear').addEventListener('click', () => { input.value = ''; trSug(true); input.focus(); });
+  // pointerdown để chọn trước khi input mất focus
+  document.getElementById('tr-sug').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.hex) { input.blur(); trPick(b.dataset.hex); } else if (b.dataset.go) trSearch();
+  });
+  document.addEventListener('pointerdown', e => { if (!e.target.closest('.tr-top') && !e.target.closest('#tr-sug')) trSug(false); });
+  document.getElementById('tr-handle').addEventListener('click', () => {
+    if (TR.sel) { TR.sel = null; trSheet('half'); trPanel(); trDraw(); return; }
+    trSheet(TR.sheet === 'peek' ? 'half' : 'peek');
+  });
+  document.getElementById('tr-panel').addEventListener('click', e => { const it = e.target.closest('.tr-item'); if (!it) return; trPick(it.dataset.hex); });
+  document.getElementById('tr-locate').onclick = trLocate;
+  trSheet('peek');
+})();
