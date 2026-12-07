@@ -1,5 +1,5 @@
-const CACHE = 'ttb-v19';
-const SHELL = ['./', 'index.html', 'styles.css?v=10', 'calc.js?v=7', 'app.js?v=9', 'extras.js?v=8', 'map.js?v=8', 'names.js?v=7', 'wx2.js?v=8', 'reg.js?v=2', 'track.js?v=15', 'tools.js?v=7', 'laws.js?v=7', 'airports.json', 'manifest.webmanifest', 'laws/index.json',
+const CACHE = 'ttb-v20';
+const SHELL = ['./', 'index.html', 'styles.css?v=10', 'calc.js?v=7', 'app.js?v=9', 'extras.js?v=8', 'map.js?v=8', 'names.js?v=7', 'wx2.js?v=8', 'reg.js?v=2', 'track.js?v=16', 'tools.js?v=7', 'laws.js?v=7', 'airports.json', 'manifest.webmanifest', 'laws/index.json',
   'vendor/tz.js', 'vendor/qrcode.js', 'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', e => {

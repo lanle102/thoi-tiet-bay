@@ -3,7 +3,8 @@
    ADS-B: Cloudflare Worker (adsb.lol) + Vercel /api/adsb (adsb.lol + adsb.fi) gọi song song, gộp theo hex.
    Lấy theo ô lưới 5° bán kính 250 NM (không phụ thuộc mức zoom) → nhiều máy bay hơn, cache dùng chung. Thông tin chặng từ adsbdb.com. */
 const TR = { map: null, layer: null, trailLayer: null, sel: null, timer: null, mode: null, list: [], trails: LS.get('trails', {}), src: '', now: 0, err: '', parts: [], ghost: new Map(), sheet: 'peek', busy: false };
-const HCMC = [10.823, 106.630], TR_ZOOM = 7, GRID = 5, TILE_R = 250, MAX_TILES = 4, GHOST_MS = 45000;
+const HCMC = [11.5, 106.9], TR_ZOOM = 7, // tâm hơi lệch bắc TP.HCM để khung nhìn ít biển, thấy cả hành lang SGN–Đà Lạt–Nha Trang
+  GRID = 5, TILE_R = 250, MAX_TILES = 4, GHOST_MS = 45000;
 const PLANE = '<svg viewBox="0 0 24 24"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>';
 function trInit() {
   if (TR.map) return;
