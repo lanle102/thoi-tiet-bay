@@ -1,5 +1,5 @@
 {
- "built": "2026-12-29T03:02:02.345Z",
+ "built": "2026-12-30T01:22:20.186Z",
  "sources": [
   {
    "id": "cfr1",
@@ -76,7 +76,7 @@
    "group": "FAA",
    "title": "FAA Aeronautical Information Manual (AIM)",
    "lang": "en",
-   "asOf": "2026-12-29",
+   "asOf": "2026-12-30",
    "url": "https://www.faa.gov/air_traffic/publications/atpubs/aim_html/",
    "license": "Tài liệu Chính phủ Hoa Kỳ (FAA) – phạm vi công cộng.",
    "count": 430,
